@@ -8,7 +8,7 @@
 
 ```
                          ┌─────────────────────────┐
- 사용자 브라우저/휴대폰(PWA) ──▶│  homelibrary-web (Nginx) │  :8080 (호스트 노출)
+ 사용자 브라우저/휴대폰(PWA) ──▶│  homelibrary-web (Nginx) │  :8080 (호스트 노출, WEB_PORT)
                          │  - React(Vite) 빌드 산출물 │
                          │  - /api/* 는 리버스 프록시  │
                          └────────────┬─────────────┘
@@ -36,6 +36,20 @@
 3개 컨테이너 + 2개 Docker volume(`homelibrary_db_data`, `homelibrary_images`) + 1개 브리지 네트워크(`homelibrary-net`)로 구성됩니다.
 컨테이너 이름과 역할은 [README.md](../README.md#컨테이너-구성)에 정리되어 있습니다.
 
+### 두 가지 운영 형태
+
+같은 코드가 `.env`의 `LIBRARY_MODE`에 따라 다르게 동작합니다.
+
+| | `family` (기본) | `personal` |
+|---|---|---|
+| 책이 보이는 범위 | 모든 계정이 한 서재 | 같은 **도서관**(`library_id`)의 멤버끼리 |
+| 가입 | 첫 계정만. 이후 관리자가 만든다 | 사이트 초대 코드(새 도서관) / 도서관 초대 코드(그 도서관의 멤버) |
+| Claude 키 | 서버 `.env` | 사용자가 넣은 자기 키(암호화 보관) |
+
+범위와 권한은 **`backend/app/library_scope.py` 한 곳**에서 정합니다. 책을 읽는 쿼리는 `books()`/`scope()`를 거치고,
+책을 바꾸는 엔드포인트는 `ensure_can_edit()`, 멤버 관리는 `ensure_can_manage()`를 부릅니다. family 모드에서는 이 함수들이
+아무것도 거르지 않습니다. 화면은 `GET /api/auth/config`로 모드를 알아냅니다.
+
 ## 2. 데이터 모델
 
 ### User (`backend/app/models/user.py`)
@@ -44,10 +58,30 @@
 |---|---|---|
 | id | int, PK | |
 | username | string(50), unique | 로그인 아이디 |
-| email | string(255), unique | |
+| email | string(255), unique, **nullable** | personal 모드 가입에서는 선택 |
 | password_hash | string(255) | bcrypt 해시 (passlib) |
-| is_admin | boolean, default false | 맨 처음 가입한 계정이 자동으로 `true` (`routers/auth.py`의 `register()`) |
+| is_admin | boolean, default false | 맨 처음 가입한 계정이 자동으로 `true`. personal 모드에서는 "운영자" |
+| anthropic_api_key_enc | text, nullable | 사용자가 넣은 Claude 키(Fernet 암호화, `services/user_keys.py`) |
+| library_id | int, nullable, FK → libraries | 속한 도서관(한 사람은 한 도서관에만) |
+| library_role | string(10), default `owner` | `owner` / `manager` / `editor` / `viewer` |
+| welcome_seen_at | datetime, nullable | 환영 안내를 본 시각 |
 | created_at | datetime | |
+
+아이디·이메일은 **대소문자를 무시하고 유일**합니다(마이그레이션 0005의 DB 인덱스).
+
+### Library (`backend/app/models/library.py`)
+
+| 필드 | 설명 |
+|---|---|
+| name, owner_user_id | 도서관 이름과 주인(한 명) |
+| invite_code | `lib-…` 도서관 초대 코드. 비우면 코드로는 못 들어온다 |
+| invite_role | 그 코드로 들어온 사람이 받는 역할 |
+
+| 역할 | 책 보기 | 책 편집 | 멤버 관리 |
+|---|---|---|---|
+| 주인 `owner` / 공동 관리자 `manager` | ✅ | ✅ | ✅ (주인의 역할·비밀번호는 제외) |
+| 편집 `editor` | ✅ | ✅ | ❌ |
+| 보기만 `viewer` | ✅ | ❌ | ❌ |
 
 ### Book (`backend/app/models/book.py`)
 
@@ -57,58 +91,121 @@
 | title / author / publisher | string, required | |
 | pub_year | int, nullable | |
 | shelf_location | string, nullable | 책꽂이 위치 |
-| category | string, nullable | |
+| category | string(300), nullable | **콤마로 여러 개**(`소설, 프랑스, 고전`). 정렬은 첫 번째 기준 |
+| isbn | string(20), nullable | 숫자만 저장(하이픈 제거) |
 | translator | string, nullable | 번역서일 경우 |
 | original_publisher | string, nullable | 원서 출판사 |
 | original_pub_year | int, nullable | 원서 출판연도 |
 | cover_image_path | string, nullable | `homelibrary_images` 볼륨 내 파일명 (UUID.jpg) |
-| comment | text, nullable | |
+| comment | text, nullable | 화면에서는 **서평**. 마크다운 원문 그대로 |
 | created_at / updated_at | datetime | |
 | owner_id | int, nullable, FK → users.id (`ON DELETE SET NULL`) | 책을 등록한 사용자. 계정이 삭제돼도 책은 남고 이 값만 NULL이 됨(가족 공용 자원이므로) |
 
-책은 소유자와 무관하게 **로그인한 모든 계정이 전체 목록을 보고 CRUD할 수 있는 공유 자원**입니다
-(가족/구성원 공용 서재를 가정한 설계 — `routers/books.py`의 어떤 엔드포인트도 `owner_id`로 필터링하지 않음).
-`is_admin` 권한은 오직 "사용자 계정 관리"(목록 조회/삭제/관리자 지정)에만 적용됩니다. 자세한 내용은 아래
-"사용자 관리" 절 참고.
+또한 `library_id`(int, nullable, FK → libraries)가 personal 모드에서 책이 보이는 범위를 정합니다. family 모드는 이 값을 보지 않고
+**로그인한 모든 계정이 전체 목록을 보고 고치는 공유 자원**으로 다룹니다.
 
-마이그레이션은 Alembic으로 관리하며 스키마 리비전은 `backend/alembic/versions/`에 있습니다
-(`0001_initial` → `0002_admin_role`). 모델을 바꾸면
-`docker exec homelibrary-api alembic revision --autogenerate -m "설명"` 으로 새 리비전을 만드세요.
+### 그 밖의 표
+
+| 표 | 쓰임 |
+|---|---|
+| `duplicate_acknowledgements` | [이건 다른 책입니다] 표시. `(library_id, reason, key)` 유일 |
+| `recommendations` | 새책 추천 캐시(하루 한 벌, 도서관별) |
+| `feedback` | 의견(종류·본문·상태·운영자 답). 계정이 지워져도 아이디와 글은 남는다 |
+
+### 마이그레이션 (`backend/alembic/versions/`)
+
+`0001` 처음 · `0002` 관리자 · `0003` ISBN · `0004` 검색 인덱스(pg_trgm) · `0005` 아이디 대소문자 무시 · `0006` 다른 책 표시 ·
+`0007` 카테고리 길이 · `0008` 추천 · `0009` 개인 서재 · `0010` 도서관 공유·의견·환영 표시
+
+API 컨테이너가 `alembic upgrade head` 뒤에 뜨므로 **마이그레이션이 실패하면 앱이 뜨지 않습니다.** 배포 전에 `backup.sh`를 돌리세요.
+모델을 바꾸면 `docker exec homelibrary-api alembic revision --autogenerate -m "설명"`으로 새 리비전을 만듭니다.
 
 ## 3. 백엔드 API 레퍼런스
 
-모든 엔드포인트(회원가입/로그인 제외)는 `Authorization: Bearer <JWT>` 헤더가 필요합니다.
+모든 엔드포인트(회원가입·로그인·`/api/auth/config`·`/api/health`·표지 이미지 제외)는 `Authorization: Bearer <JWT>` 헤더가 필요합니다.
 
 ### 인증 (`app/routers/auth.py`)
 | Method | Path | 설명 |
 |---|---|---|
-| POST | `/api/auth/register` | 회원가입, JSON `{username, email, password}` → 토큰 반환 |
+| GET | `/api/auth/config` | 로그인 전 화면이 쓰는 설정: `library_mode`, `signup_enabled`, `signup_requires_invite` |
+| POST | `/api/auth/register` | 회원가입 → 토큰. family는 **계정이 0개일 때만**, personal은 `invite_code` 필요 |
 | POST | `/api/auth/login` | 로그인, `application/x-www-form-urlencoded` (`username`, `password`) → 토큰 반환 |
 | GET | `/api/auth/me` | 현재 로그인한 사용자 정보 |
+
+로그인·가입은 nginx에서 접속자별 분당 10회로 제한합니다(넘으면 429).
 
 ### 사용자 관리 — 관리자 전용 (`app/routers/users.py`)
 `auth/deps.py`의 `require_admin` 의존성으로 보호되며, `is_admin=False` 계정이 호출하면 `403`.
 
 | Method | Path | 설명 |
 |---|---|---|
-| GET | `/api/users` | 전체 사용자 목록 (가입순) |
-| DELETE | `/api/users/{id}` | 계정 삭제. 자기 자신 삭제 불가, 마지막 남은 관리자 삭제 불가. 그 사람이 등록한 책은 `owner_id`만 NULL로 바뀌고 유지됨 |
-| PUT | `/api/users/{id}/admin` | JSON `{"is_admin": true\|false}` — 관리자 지정/해제. 마지막 남은 관리자는 스스로 해제 불가 |
+| GET | `/api/users` | 사용자 목록. personal 모드에서는 **이메일을 빼고** 돌려준다 |
+| POST | `/api/users` | 가족 계정 만들기(family 전용. personal은 초대 코드나 [우리 도서관]을 쓴다) |
+| DELETE | `/api/users/{id}` | 계정 삭제. 자기 자신·마지막 관리자는 불가. family에서는 그 사람이 넣은 책이 남는다 |
+| PUT | `/api/users/{id}/admin` | 관리자 지정/해제. 마지막 관리자는 해제 불가 |
+| PUT | `/api/users/{id}/password` | 비밀번호 재설정(family 전용. personal 운영자는 남의 비밀번호를 바꿀 수 없다) |
+
+### 내 설정 (`app/routers/me.py`)
+| Method | Path | 설명 |
+|---|---|---|
+| GET / PUT / DELETE | `/api/me/ai-key` | 내 Claude 키 상태(끝 4자리만) / 저장 / 삭제. 저장·삭제는 personal 전용 |
+| PUT | `/api/me/password` | 내 비밀번호 바꾸기(지금 비밀번호 확인) |
+| PUT | `/api/me/welcome-seen` | 환영 안내를 봤다고 표시 |
+
+### 우리 도서관 (`app/routers/library.py`, personal 전용)
+| Method | Path | 설명 |
+|---|---|---|
+| GET / PUT | `/api/library` | 도서관 정보와 멤버 / 이름 바꾸기 |
+| POST | `/api/library/members` | 멤버 계정을 직접 만들기 |
+| PUT | `/api/library/members/{id}/role` | 역할 바꾸기 |
+| PUT | `/api/library/members/{id}/password` | 멤버 비밀번호 재설정 |
+| DELETE | `/api/library/members/{id}` | 멤버 빼기 |
+| POST / DELETE | `/api/library/invite-code` | 도서관 초대 코드 만들기(역할 지정) / 끄기 |
+
+조회를 뺀 나머지는 주인과 공동 관리자만 쓸 수 있습니다.
+
+### 의견 (`app/routers/feedback.py`)
+| Method | Path | 설명 |
+|---|---|---|
+| POST | `/api/feedback` | 의견 보내기(하루 횟수 제한). 설정돼 있으면 운영자에게 텔레그램 알림 |
+| GET | `/api/feedback/mine` | 내가 보낸 의견과 답 |
+
+### 운영자 (`app/routers/admin.py`, 관리자 전용)
+| Method | Path | 설명 |
+|---|---|---|
+| GET | `/api/admin/libraries` | 도서관 현황. 책 제목·이메일은 주지 않는다 |
+| DELETE | `/api/admin/libraries/{id}` | 도서관 삭제(책·멤버 포함) |
+| GET | `/api/admin/backup` | **암호화된** 백업 파일 내려받기(`services/site_backup.py`) |
+| POST | `/api/admin/restore` | 그 파일로 복구. 아이디가 다른 도서관과 겹치면 아무것도 바꾸지 않고 409 |
+| GET, PUT | `/api/admin/feedback`, `/api/admin/feedback/{id}` | 의견함, 답·상태 (family에서도 씀) |
+
+### 새책 추천 (`app/routers/recommend.py`)
+| Method | Path | 설명 |
+|---|---|---|
+| GET | `/api/recommendations` | 캐시된 추천. 하루가 지났으면 새로 만든다(1분 남짓 — nginx 제한 시간 300초) |
+| POST | `/api/recommendations/refresh` | 지금 새로 만들기 |
 
 ### 책 (`app/routers/books.py`)
 | Method | Path | 설명 |
 |---|---|---|
-| GET | `/api/books` | 목록. 쿼리: `sort_by`(title/author/publisher/pub_year/category/shelf_location/created_at), `order`(asc/desc), `title`/`author`/`publisher`/`category`(부분일치 필터), `skip`, `limit` |
-| GET | `/api/books/search?q=` | 제목/저자/출판사/번역자 통합 검색 (최대 100건) |
-| GET | `/api/books/cover-candidates?title=&author=&limit=` | 인터넷(알라딘·Google Books·교보문고)에서 표지 후보를 최대 `limit`(기본 3, 최대 4)개 찾아 내려받고 `{"candidates": [{image_path, source, title, author, publisher, pub_year}]}` 반환. `image_path`는 `tmp/<uuid>.jpg` 형태의 임시 경로 |
+| GET | `/api/books` | 목록. `sort_by`, `order`, `title`/`author`/`publisher`/`category`(부분일치, 띄어쓰기 무시), `shelf`(**반복해서 여러 개**), `skip`, `limit` |
+| GET | `/api/books/search?q=` | 통합 검색(`skip`, `limit`). 구절 우선 → 단어 나누기, 띄어쓰기·하이픈 무시, 로마자 음역 |
+| GET | `/api/books/cover-candidates?title=&author=&limit=` | 인터넷 표지 후보(기본 6, 최대 8). `image_path`는 `tmp/<uuid>.jpg` 임시 경로 |
+| GET | `/api/books/lookup-isbn?isbn=` | ISBN으로 서지정보 조회 |
+| GET | `/api/books/check-duplicate` | 등록 전 중복 확인(`isbn`, `title`, `author`, `exclude_id`) |
+| GET | `/api/books/duplicates` | 이미 들어간 중복 묶음 |
+| POST | `/api/books/duplicates/acknowledge`, `…/acknowledge-all`, `…/unacknowledge` | [이건 다른 책입니다] 표시 / 모두 / 취소 |
+| GET, POST | `/api/books/broken-covers`, `/api/books/repair-covers` | 깨진 표지 찾기 / 다시 받기 |
+| GET, POST | `/api/books/unused-images`, `/api/books/purge-unused-images` | 안 쓰는 이미지(personal에서는 운영자만) |
+| GET | `/api/books/shelves`, `/api/books/categories` | 책꽂이·카테고리와 권수 |
+| POST | `/api/books/categories/rename`, `/api/books/bulk-shelf` | 카테고리 이름 바꾸기(=합치기) / 책꽂이 일괄 지정 |
 | GET | `/api/books/{id}` | 상세 |
 | POST | `/api/books` | 생성 (multipart/form-data: 필드 + `cover_image`(파일, 선택) 또는 `cover_image_path`(스캔/표지검색에서 이미 저장된 파일명, 선택)) |
 | PUT | `/api/books/{id}` | 수정 (동일 form 형식 + `cover_image_path`로 표지 교체, `remove_image=true`로 표지 삭제) |
 | DELETE | `/api/books/{id}` | 개별 삭제 |
 | DELETE | `/api/books/bulk` | 다중 삭제, JSON `{"ids": [1,2,3]}` |
 
-`GET /api/books`, `GET /api/books/cover-candidates`, `DELETE /api/books/bulk` 라우트는
-`/api/books/{book_id}` 보다 먼저 등록되어야 "search"/"cover-candidates"/"bulk"가 동적 경로에
+`/api/books/` 아래의 고정 경로는 모두 `/api/books/{book_id}` 보다 **먼저** 등록되어야 동적 경로에
 잘못 매칭되지 않습니다 (FastAPI는 등록 순서대로 매칭).
 
 **표지 후보 이미지의 수명**: 후보는 `images_dir/tmp/`에 저장되며, 사용자가 골라 저장하면
@@ -121,10 +218,11 @@
 |---|---|---|
 | GET | `/api/export/excel` | 전체 책 + 표지 이미지를 zip(`books.xlsx` + `images/`)으로 다운로드. xlsx에는 셀에 표지 썸네일이 임베드됨 |
 | GET | `/api/export/csv` | 동일하되 `books.csv` 포함 |
+| GET | `/api/export/excel/list`, `/api/export/csv/list` | 표지 없이 **목록만**(가벼움) |
 | POST | `/api/import/excel` | zip(images 포함) 또는 단독 `.xlsx` 업로드 → 책 일괄 생성 |
 | POST | `/api/import/csv` | zip 또는 단독 `.csv` 업로드 → 책 일괄 생성 |
 
-Import는 항상 **새 책으로 추가**하며(기존 행 업데이트 아님), `title`/`author`/`publisher`가 비어있는 행은 건너뜁니다.
+맨 앞 **`번호`(id) 열이 있으면 그 책을 수정**하고, 없으면 새 책으로 추가합니다(엑셀 왕복 편집). 되돌릴 수 없으니 먼저 백업하세요.
 zip 안의 `image_filename` 컬럼과 `images/` 폴더의 파일명이 일치해야 표지가 함께 들어옵니다.
 
 ### 스캔 (`app/routers/scan.py`)
@@ -167,26 +265,27 @@ React 18 + Vite 5, 라우팅은 `react-router-dom`. **빌드 파이프라인 방
 
 ```
 src/
-├── api/            # 기능별 백엔드 호출 모듈 (client, auth, books, importExport, scan, users)
+├── api/            # 기능별 백엔드 호출 모듈
 ├── context/         # AuthContext — 로그인 상태, JWT localStorage 관리
 ├── pages/            # 라우트 단위 화면
-│   ├── Login / Register
-│   ├── Home                 # "홈" 메뉴 — 목록/정렬/필터
-│   ├── BookSearch            # "책 찾기" 메뉴 — 상단 검색창 결과
-│   ├── AddBook                # "새책 추가" 메뉴 — 수동 입력 + 스캔 연동
-│   ├── Scan                    # 카메라 캡처 → /api/scan/extract 호출 → AddBook으로 이동
-│   ├── Admin                    # "관리" 메뉴 랜딩
-│   ├── AdminManageBooks           # 책 개별/다중 삭제
-│   ├── AdminImportExport           # Import/Export
-│   └── AdminUsers                   # 사용자 관리 (관리자 계정에게만 메뉴 노출, 백엔드도 403으로 이중 보호)
-└── components/       # 재사용 UI (NavBar, SearchBox, BookTable, BookFilterBar,
-                       #  BookDetailModal, BookForm, ImageUploader, CameraCapture, ConfirmDialog)
+│   ├── Login / Register / Install(앱 설치 안내, 로그인 불필요)
+│   ├── Home / BookSearch / AddBook / Scan / BookReview(서평) / Recommend
+│   ├── Library(우리 도서관) / Settings(내 설정) / Help(도움말·의견)
+│   └── Admin*               # 책 관리, 가져오기·내보내기, 카테고리 정리, 서재 점검, 사용자, 운영자 화면, 의견함
+├── components/       # NavBar, Sidebar, BookTable(표+카드), BookGrid, BookFilterBar, BookDetailModal, BookForm,
+│                     #  BarcodeScanner, ScanBatchReview, CoverPicker, ReviewMarkdown, WelcomeModal, UpdatePrompt …
+├── hooks/            # useSelectedBook(팝업 상태를 주소에), useBusyWhile, useDebouncedValue
+└── utils/            # serverConfig(모드), permissions(역할), appBusy, forgivingMarkdown, defaultShelf …
 ```
 
 ### 인증 흐름
 - 로그인/회원가입 성공 시 JWT를 `localStorage`(`hl_token`)에 저장, axios 인터셉터(`api/client.js`)가 매 요청에 `Authorization` 헤더 부착
 - 401 응답을 받으면 토큰 삭제 후 `/login`으로 리다이렉트
 - `App.jsx`의 `ProtectedLayout`이 `useAuth().isAuthenticated`를 확인해 비로그인 접근을 `/login`으로 리다이렉트
+
+### 바코드 스캔
+`BarcodeScanner.jsx`는 기기 내장 `BarcodeDetector`를 먼저 쓰고 없으면 ZXing을 씁니다(iOS). 화면을 잘라 키워 여러 번 읽고,
+기기가 지원하면 줌·초점·플래시를 켭니다. 카메라를 못 쓰면(HTTP 주소 등) 바코드 사진 한 장으로 바뀝니다.
 
 ### 새책 추가 ↔ 스캔 연동 (여러 권 일괄 처리)
 `Scan.jsx`는 **[📷 카메라로 사진찍기] / [🖼 사진 파일 선택]** 두 버튼을 보여줍니다.
@@ -286,8 +385,8 @@ iPhone 기본 촬영 포맷인 **HEIC/HEIF**는 (1) Pillow가 기본 빌드로 �
 `create_book`(표지 파일도 `cover_image_path`도 없을 때)과 `update_book`(아직 표지가 없는 책을 수정할 때)
 양쪽에서 호출됩니다. 사용자가 직접 올린 이미지는 절대 덮어쓰지 않음(이미 표지가 있으면 호출 자체를 안 함).
 
-### 사용자 관리 / 가족 공유
-모든 계정은 같은 책 목록을 보고 CRUD할 수 있습니다(가입만 하면 바로 공유 서재 사용 가능). `is_admin`은
+### 사용자 관리 / 가족 공유 (family 모드)
+모든 계정은 같은 책 목록을 보고 CRUD할 수 있습니다(계정은 관리자가 만듭니다). `is_admin`은
 오직 "사용자 계정 관리" 화면 노출 여부에만 관여 — `Admin.jsx`가 `useAuth().user.is_admin`을 확인해
 "사용자 관리" 카드를 조건부로 보여주고, 실제 접근 제어는 백엔드의 `require_admin`(403)이 최종적으로 보장합니다.
 맨 처음 가입한 계정이 자동으로 관리자가 되며, 이후 관리자가 다른 계정을 관리자로 지정/해제하거나 삭제할 수
@@ -297,17 +396,15 @@ iPhone 기본 촬영 포맷인 **HEIC/HEIF**는 (1) Pillow가 기본 빌드로 �
 `vite-plugin-pwa`(`generateSW` 모드)로 `manifest.webmanifest`/`sw.js`를 빌드 시 자동 생성.
 `workbox.runtimeCaching`으로 `/api/images/*`만 CacheFirst로 캐시하고, `/api/*` 나머지는 캐시하지 않도록
 `navigateFallbackDenylist`로 제외해 인증/데이터 API가 오프라인 캐시로 꼬이지 않게 함.
-아이콘(`frontend/public/icons/icon-192.png`, `icon-512.png`)은 현재 placeholder(단색 배경 + 사각형)이므로
-실제 배포 전에 디자인 아이콘으로 교체 권장.
+새 버전은 보는 중이면 화면을 옮길 때 조용히 반영하고, 입력 중이면 배너로 묻습니다(`utils/appBusy.js`, `UpdatePrompt.jsx`).
+아이콘은 `tools/make_icons.py`로 만듭니다(PNG를 직접 고치지 말 것).
 
 ## 5. 알려진 제한사항 / 향후 개선 아이디어
 
-- JWT를 `localStorage`에 저장 — XSS에 취약할 수 있어 공인 인터넷에 노출할 경우 HTTPS 필수, 가능하면 httpOnly 쿠키 방식으로 전환 검토
-- Import는 항상 "새로 추가"이며 기존 행을 갱신하는 업서트 기능은 없음 (중복 방지 로직 없음)
-- 책은 의도적으로 전역 공유(누구나 CRUD 가능) — 가족 공용 서재를 가정한 설계이며 "책 단위 권한"은 없음. 계정 관리만 관리자 전용
-- 표지 이미지 삭제 시 실제 파일은 지우지만 별도 정리(orphan cleanup) 배치는 없음
-- PWA 아이콘이 placeholder — 실제 아이콘 이미지로 교체 필요
-- 카메라는 `getUserMedia`(실시간 미리보기)를 아예 쓰지 않고 `<input capture="environment">`(기기
-  카메라 앱 직접 실행)만 사용 — HTTPS 없이도 동작하지만, 그 대신 실시간 미리보기·셔터 UX는 없음(한 장
-  찍을 때마다 카메라 앱이 열렸다 닫힘). Tailscale HTTPS 설정([docs/INSTALL.md](INSTALL.md) 7단계)은
-  여전히 유효하고 권장되지만, 카메라 기능 자체의 필수 조건은 아니게 됨
+- JWT를 `localStorage`에 저장 — XSS에 약할 수 있다. 공개 운영에는 HTTPS 필수, httpOnly 쿠키 전환은 검토 대상
+- 엑셀·CSV 가져오기는 되돌릴 수 없다(먼저 백업)
+- 한 사람은 한 도서관에만 속한다. 메일로 비밀번호를 찾는 기능은 없다
+- 표지 이미지(`/api/images/…`)는 로그인 없이 열린다. 파일 이름이 임의의 긴 문자열이라 추측하기는 어렵다
+- 실시간 바코드 스캔과 홈 화면 앱은 HTTPS에서만 된다
+- 음역 검색은 한자로 적힌 저자나 아주 짧은 이름에는 듣지 않는다
+- 자동화된 단위 테스트가 없다. 격리 점검(`tools/check_isolation.py`)과 CSS 검사(`tools/check_css.py`)만 있다
