@@ -2,7 +2,7 @@
  * axios 오류를 사용자가 행동할 수 있는 문구로 바꾼다.
  *
  * 왜 필요한가: 서버 응답이 아예 없을 때(네트워크 단절)도 "로그인에 실패했습니다"라고만 떠서,
- * 비밀번호가 틀린 건지 연결이 안 되는 건지 알 수 없었다. 실제로 아이폰이 Tailscale에서
+ * 비밀번호가 틀린 건지 연결이 안 되는 건지 알 수 없었다. 실제로 휴대폰의 연결이
  * 끊겨 있었는데 비밀번호를 의심하느라 시간을 썼다.
  *
  * 핵심 구분: `err.response`가 있으면 서버가 답한 것(인증 실패 등),
@@ -33,17 +33,12 @@ export function describeApiError(err, fallback = "요청을 처리하지 못했�
     return "서버 응답이 너무 느립니다. 잠시 후 다시 시도해주세요.";
   }
 
-  const onTailscale = typeof location !== "undefined" && location.hostname.endsWith(".ts.net");
-  if (onTailscale) {
-    return "서버에 연결할 수 없습니다. 휴대폰의 Tailscale 앱이 연결되어 있는지 확인해주세요.";
-  }
-  // 인터넷 공개 주소(예: homelibrary.kr)는 Tailscale이 필요 없다.
-  // LAN 주소(사설 IP·localhost)일 때만 같은 WiFi/Tailscale을 안내한다.
+  // 인터넷 공개 주소면 인터넷만 확인하면 된다. 집 안 주소(사설 IP·localhost)나 VPN 주소(.ts.net —
+  // 직접 운영하면서 Tailscale을 쓰는 사람)는 같은 WiFi·VPN에 있어야 닿는다.
   const host = typeof location !== "undefined" ? location.hostname : "";
-  const onLan = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host);
-  const onPublicDomain = !!host && !onLan;
-  if (onPublicDomain) {
-    return "서버에 연결할 수 없습니다. 인터넷 연결을 확인해주세요.";
-  }
-  return "서버에 연결할 수 없습니다. 네트워크(같은 WiFi 또는 Tailscale) 연결을 확인해주세요.";
+  const onPrivate =
+    !host || /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) || host.endsWith(".ts.net");
+  return onPrivate
+    ? "서버에 연결할 수 없습니다. 같은 WiFi(또는 VPN)에 연결되어 있는지 확인해주세요."
+    : "서버에 연결할 수 없습니다. 인터넷 연결을 확인해주세요.";
 }

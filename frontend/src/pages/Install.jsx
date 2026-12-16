@@ -79,7 +79,7 @@ export default function Install() {
       </ol>
       <p className="install-note">
         이미 설치돼 있다면 그냥 덮어 설치하면 됩니다. 책 데이터는 서버에 있어 그대로입니다.
-        (1.0 → 1.1은 주소가 바뀌어 <b>한 번 다시 로그인</b>해야 합니다)
+        (1.0을 쓰고 계셨다면 주소가 바뀌어 <b>한 번 다시 로그인</b>해야 합니다)
       </p>
     </section>
   );
@@ -99,7 +99,7 @@ export default function Install() {
       </ol>
       <p className="install-note">
         추가할 때의 주소가 아이콘에 그대로 박힙니다. 주소창이 <b>{shownHost}</b>인지
-        확인하고 추가해 주세요. 예전에 Tailscale 주소(…ts.net)로 추가한 아이콘은 지우고 다시 추가하면 됩니다.
+        확인하고 추가해 주세요. 예전에 추가한 아이콘이 열리지 않으면 지우고 다시 추가해 주세요.
       </p>
     </section>
   );
@@ -112,17 +112,12 @@ export default function Install() {
         <p className="install-already">✓ 이미 앱으로 실행 중입니다. 따로 설치하지 않아도 됩니다.</p>
       )}
 
-      {/* 2026-10-11까지는 여기에 "먼저 Tailscale을 설치해 주세요"가 있었다. 공개 주소가 생겨
-          필요 없어졌다 — 오히려 Tailscale VPN이 켜져 있으면 삼성페이·카드결제가 실패한다는 제보가 있었다. */}
       {!personal && (
       <section className="install-card install-prereq">
-        <h2>✓ Tailscale은 필요 없습니다</h2>
+        <h2>✓ 집 밖에서도 열립니다</h2>
         <p>
-          이제 <b>{PUBLIC_URL.replace("https://", "")}</b> 주소로 집 밖 어디서든 열립니다.
+          <b>{PUBLIC_URL.replace("https://", "")}</b> 주소로 집 밖 어디서든 열립니다.
           와이파이든 데이터든 인터넷만 되면 됩니다.
-        </p>
-        <p className="install-note">
-          Tailscale을 서재 때문에 켜 두셨다면 꺼도 됩니다. 처음 한 번은 다시 로그인해야 합니다.
         </p>
       </section>
       )}

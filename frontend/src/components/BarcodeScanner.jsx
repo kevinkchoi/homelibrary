@@ -269,8 +269,7 @@ export default function BarcodeScanner({
         startPhotoMode(
           window.isSecureContext
             ? "이 브라우저에서는 실시간 카메라를 쓸 수 없습니다. 사진으로 스캔해주세요."
-            : "실시간 스캔은 HTTPS 주소에서만 됩니다. Tailscale 주소(https://…ts.net)로 접속하면 " +
-              "카메라로 바로 읽을 수 있습니다. 지금은 사진으로 스캔해주세요."
+            : "실시간 스캔은 HTTPS 주소(https://…)로 접속했을 때만 됩니다. 지금은 사진으로 스캔해주세요."
         );
         return;
       }
